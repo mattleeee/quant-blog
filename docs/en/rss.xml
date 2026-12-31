@@ -7,6 +7,13 @@
         <language>en-us</language>
         
         <item>
+            <title>Idempotent Deployment: Designing a Patch Script You Can Re-Run</title>
+            <link>https://www.hkcode.dpdns.org/en/posts/47.html</link>
+            <description>Deployment scripts fail in the middle. A network drop, a reboot, a killed SSH session, a full disk — the process dies between step 4 and step 5, and now the rem...</description>
+            <pubDate>2026-12-31</pubDate>
+            <category>Domains &amp; Deployment</category>
+        </item>
+        <item>
             <title>Shipping Quant Code to a Locked-Down Windows Server with robocopy and schtasks</title>
             <link>https://www.hkcode.dpdns.org/en/posts/112.html</link>
             <description>Deploying code to a locked-down Windows server is mostly a problem of working with what is already there....</description>
@@ -137,13 +144,6 @@
             <link>https://www.hkcode.dpdns.org/en/posts/40.html</link>
             <description>Long-term holding is often framed as the opposite of active risk management: you pick an asset, size it, and wait....</description>
             <pubDate>2026-11-07</pubDate>
-            <category>Quant Trading</category>
-        </item>
-        <item>
-            <title>Anti-Overfitting for Retail Backtests: Few Rules, Fewer Trades, More Skepticism</title>
-            <link>https://www.hkcode.dpdns.org/en/posts/39.html</link>
-            <description>Why the Fifth Rule Is Usually Noise Every discretionary backtest dies the same death. You start with a simple idea — buy the pullback, exit on a failed retest....</description>
-            <pubDate>2026-11-06</pubDate>
             <category>Quant Trading</category>
         </item>
     </channel>
