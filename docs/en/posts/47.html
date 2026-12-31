@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Idempotent Deployment: Designing a Patch Script You Can Re-Run - Code & Quant</title>
+    <meta name="author" content="mattleeee">
+        <meta name="description" content="Deployment scripts fail in the middle. A network drop, a reboot, a killed SSH session, a full disk — the process dies be...">
+    <meta name="keywords" content="idempotency,deployment script,re-runnable,patching">
+    <meta property="og:title" content="Idempotent Deployment: Designing a Patch Script You Can Re-Run">
+    <meta property="og:description" content="Deployment scripts fail in the middle. A network drop, a reboot, a killed SSH session, a full disk — the process dies be...">
+    <meta property="og:type" content="article">
+    <meta property="og:site_name" content="Code & Quant">
+    <meta property="og:url" content="https://www.hkcode.dpdns.org/en/posts/47.html">
+    <link rel="stylesheet" href="/en/css/style.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11/styles/github-dark.min.css">
+</head>
+<body>
+<div class="reading-progress" id="readingProgress"></div>
+    <header>
+        <nav>
+            <a href="/en/" class="logo">Code & Quant</a>
+            <div class="nav-links">
+                <a href="/en/">Home</a>
+                <a href="/en/categories.html">Categories</a>
+                <a href="/en/about.html">About</a>
+                <a href="/">中文</a>
+            </div>
+        </nav>
+    </header>
+    <main>
+        <div class="article-wrapper">
+        <article class="post">
+            <h1>Idempotent Deployment: Designing a Patch Script You Can Re-Run</h1>
+            <div class="post-meta">
+                <span class="date">2026-12-31</span>
+                <span class="category"><span class="tag-badge">Domains &amp; Deployment</span></span>
+            </div>
+            <div class="post-content">
+<p>Deployment scripts fail in the middle. A network drop, a reboot, a killed SSH session, a full disk — the process dies between step 4 and step 5, and now the remote host is in a state that matches neither "before" nor "after". The next run has to figure out what happened and finish the job without breaking anything that already succeeded. That property is idempotency, and for remote patch scripts it is not optional.</p>
+<p>This article covers the design rules that make a patch script safe to re-run, the anti-patterns that quietly break re-entrancy, and a checklist you can apply to any remote patching job.</p>
+<h2 id="what-idempotency-actually-means-here">What idempotency actually means here</h2>
+<p>An idempotent script produces the same end state whether you run it once or five times, including when earlier runs died partway through. The practical consequence: every step must be able to answer "is this change already applied?" <em>before</em> it applies anything, and the answer must come from inspecting the target state — not from a counter, a log file, or the script's own memory.</p>
+<p>There are two failure modes to design against:</p>
+<ol>
+<li><strong>The second pass misjudges.</strong> A file was half-written when the connection dropped. The script checks "does the file exist?" — yes — and skips it. The host now runs a truncated config.</li>
+<li><strong>The second pass double-applies.</strong> A line was appended to a config file, the script crashes before recording success, and the re-run appends it again. Now the config has two copies and the service refuses to start.</li>
+</ol>
+<p>Both are solved by the same discipline: check, then act, then flush, and make the check based on content.</p>
+<h2 id="core-design-rules">Core design rules</h2>
+<h3 id="rule-1-check-before-you-act-and-check-content">Rule 1: Check before you act, and check content</h3>
+<p>The check must inspect what is actually on disk, not what the script <em>expects</em> to be there. For file patches, that means hashing or pattern-matching the content:</p>
+<pre class="codehilite"><code class="language-python">import hashlib
+from pathlib import Path
+
+def file_matches(path: Path, expected_sha256: str) -&gt; bool:
+    if not path.exists():
+        return False
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest == expected_sha256
+</code></pre>
+
+<p>For config edits, a content marker is usually better than a hash, because the file may legitimately contain other changes. Anchoring on a unique marker line or a section header survives unrelated edits:</p>
+<pre class="codehilite"><code class="language-python">MARKER = &quot;# managed-by: patch-2024-06-nginx-timeout&quot;
+
+def marker_present(path: Path) -&gt; bool:
+    if not path.exists():
+        return False
+    return MARKER in path.read_text(encoding=&quot;utf-8&quot;, errors=&quot;replace&quot;)
+</code></pre>
+
+<p>The marker must be unique to this patch. <code>timeout = 30</code> is not a marker — it may already exist for unrelated reasons. <code># managed-by: patch-2024-06-nginx-timeout</code> is.</p>
+<h3 id="rule-2-anchors-are-content-not-position">Rule 2: Anchors are content, not position</h3>
+<p>Position-based checks are the most common source of "already applied" false positives. Line number 12 is not a stable identity: an earlier patch, a manual edit, or a different file version shifts everything. If your script says "if line 12 == X, skip", it will misjudge the moment anything above line 12 changes.</p>
+<p>Anchor on a unique content string instead:</p>
+<pre class="codehilite"><code class="language-python">def ensure_line(path: Path, anchor: str, new_line: str) -&gt; bool:
+    &quot;&quot;&quot;Insert new_line immediately after the line containing anchor.
+    Returns True if the file was modified.&quot;&quot;&quot;
+    text = path.read_text(encoding=&quot;utf-8&quot;)
+    if new_line in text.splitlines():
+        return False  # already applied
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if anchor in line:
+            lines.insert(i + 1, new_line)
+            path.write_text(&quot;\n&quot;.join(lines) + &quot;\n&quot;, encoding=&quot;utf-8&quot;)
+            return True
+    raise RuntimeError(f&quot;anchor not found in {path}: {anchor!r}&quot;)
+</code></pre>
+
+<p>The function is idempotent because the "already applied" test is the presence of the exact new line, and the insertion point is discovered by searching for the anchor each time.</p>
+<h3 id="rule-3-write-atomically-then-flush">Rule 3: Write atomically, then flush</h3>
+<p>A patch that dies mid-write leaves a corrupt file. The fix is the standard temp-file-plus-rename pattern, with an explicit <code>fsync</code> so the rename is durable before you move on:</p>
+<pre class="codehilite"><code class="language-python">import os
+import tempfile
+
+def atomic_write(path: Path, content: str) -&gt; None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + &quot;.&quot;)
+    try:
+        with os.fdopen(fd, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+</code></pre>
+
+<p><code>os.replace</code> is atomic on POSIX and on Windows (where it replaces an existing file). Combined with <code>fsync</code>, the target either has the old content or the new content — never a half-written mix. This is what makes "partial success safe to re-run": after a crash, the file on disk is a valid state the next run can reason about.</p>
+<h3 id="rule-4-flush-the-journal-after-every-step">Rule 4: Flush the journal after every step</h3>
+<p>If the script keeps a progress record — a state file, a database row, a marker — write it <em>after</em> each successful step and flush it. Don't batch. A journal that only updates at the end is worthless when the process dies at step 4.</p>
+<pre class="codehilite"><code class="language-python">import json
+
+class Journal:
+    def __init__(self, path: Path):
+        self.path = path
+        self.data = json.loads(path.read_text()) if path.exists() else {}
+
+    def mark(self, step: str, detail: dict) -&gt; None:
+        self.data[step] = detail
+        atomic_write(self.path, json.dumps(self.data, indent=2))
+</code></pre>
+
+<p>The journal is a convenience, not the source of truth — the content checks are. If the journal is lost or stale, the script still works because every step re-derives its state from the target. That redundancy is intentional.</p>
+<h3 id="rule-5-make-each-step-independently-re-entrant">Rule 5: Make each step independently re-entrant</h3>
+<p>Structure the script as a list of small steps, each of which is safe to run in isolation and safe to run twice. A step should not assume the previous step ran in this invocation. If step 5 needs a directory that step 4 creates, step 5 should create it if missing rather than failing.</p>
+<pre class="codehilite"><code class="language-python">def step_ensure_dir(path: Path) -&gt; None:
+    path.mkdir(parents=True, exist_ok=True)
+
+def step_ensure_line(path: Path, anchor: str, line: str) -&gt; None:
+    ensure_line(path, anchor, line)
+</code></pre>
+
+<p>Both are trivially re-entrant. The whole script becomes a sequence of such steps, and the top-level runner just executes them in order:</p>
+<pre class="codehilite"><code class="language-python">STEPS = [
+    (&quot;dir&quot;, lambda: step_ensure_dir(Path(&quot;/etc/myapp/conf.d&quot;))),
+    (&quot;timeout&quot;, lambda: step_ensure_line(
+        Path(&quot;/etc/nginx/nginx.conf&quot;), &quot;http {&quot;, &quot;    proxy_read_timeout 60s;&quot;)),
+]
+
+def run() -&gt; None:
+    journal = Journal(Path(&quot;/var/lib/myapp/patch-state.json&quot;))
+    for name, fn in STEPS:
+        fn()
+        journal.mark(name, {&quot;ok&quot;: True})
+</code></pre>
+
+<p>If the process dies after <code>timeout</code> but before the next step, a re-run executes <code>dir</code> and <code>timeout</code> again — both no-ops — and continues. No state is double-applied.</p>
+<h2 id="anti-patterns-that-break-re-entrancy">Anti-patterns that break re-entrancy</h2>
+<h3 id="delete-then-recreate">Delete-then-recreate</h3>
+<pre class="codehilite"><code class="language-python"># BAD
+shutil.rmtree(&quot;/etc/myapp/conf.d&quot;)
+shutil.copytree(&quot;conf.d&quot;, &quot;/etc/myapp/conf.d&quot;)
+</code></pre>
+
+<p>If the process dies after <code>rmtree</code> and before <code>copytree</code> completes, the directory is gone or half-populated. The re-run deletes what survived and starts over — which is fine <em>only if</em> the source is intact and nothing else depends on the directory in the meantime. In practice, a service watching that directory will misbehave, and if the source tree is remote, the re-run may not be able to fetch it. Replace with: write each file atomically, and remove only files that are no longer in the source manifest.</p>
+<h3 id="counting-based-checks">Counting-based checks</h3>
+<pre class="codehilite"><code class="language-python"># BAD
+if len(config_lines) &lt; 42:
+    append_missing_lines(config_lines)
+</code></pre>
+
+<p>Line counts drift. A comment added by an operator, a blank line, a different file version — any of these change the count and the check misfires. Count what you care about: the presence of specific markers, the hash of specific files, the existence of specific keys.</p>
+<h3 id="if-file-exists-skip">"If file exists, skip"</h3>
+<pre class="codehilite"><code class="language-python"># BAD
+if not target.exists():
+    target.write_text(new_content)
+</code></pre>
+
+<p>This is the truncated-file trap. The file exists but is half-written from a previous crash. Check the content hash or a completion marker instead.</p>
+<h3 id="trusting-the-journal-alone">Trusting the journal alone</h3>
+<pre class="codehilite"><code class="language-python"># BAD
+if journal.data.get(&quot;step_4&quot;):
+    return  # assume step 4's effects are present
+</code></pre>
+
+<p>The journal can be stale if the process died between the effect and the journal write. Always verify against the target state; treat the journal as a hint.</p>
+<h3 id="non-unique-markers">Non-unique markers</h3>
+<pre class="codehilite"><code class="language-python"># BAD
+if &quot;timeout&quot; in config_text:
+    return
+</code></pre>
+
+<p><code>timeout</code> appears in dozens of unrelated contexts. Use a patch-specific marker string that cannot appear by accident.</p>
+<h2 id="remote-patching-checklist">Remote patching checklist</h2>
+<p>Before you ship a remote patch script, walk through this list:</p>
+<ol>
+<li><strong>Every step has a content-based pre-check.</strong> No step assumes it is running for the first time.</li>
+<li><strong>No position-based anchors.</strong> Line numbers, "first occurrence", and "last line" are forbidden as identity checks.</li>
+<li><strong>All file writes are atomic.</strong> Temp file in the same directory, <code>fsync</code>, <code>os.replace</code>.</li>
+<li><strong>The journal flushes after every step.</strong> <code>fsync</code> the journal file too, not just the patched files.</li>
+<li><strong>Steps are independently re-entrant.</strong> Each step creates its own prerequisites; none depends on a prior step having run in this invocation.</li>
+<li><strong>Markers are unique and patch-specific.</strong> Include a patch ID and date in the marker string.</li>
+<li><strong>No delete-then-recreate of live directories.</strong> Write files atomically; remove only what the manifest says is obsolete.</li>
+<li><strong>Service restarts are conditional.</strong> Restart only if a file actually changed (the step returns a <code>modified</code> flag), and make the restart itself idempotent (a restart of an already-stopped service is fine; a restart loop is not).</li>
+<li><strong>The script is safe to run on a host where it already succeeded.</strong> Run it twice in staging and diff the resulting state — there should be zero differences.</li>
+<li><strong>Failure output is actionable.</strong> When an anchor is missing or a hash mismatches, print the file path, the expected marker, and the actual first differing line. Debugging a half-applied patch at 2 a.m. is much easier with that context.</li>
+<li><strong>The script is safe to interrupt.</strong> Kill it mid-run (<code>SIGKILL</code> is the honest test) and re-run it. The end state must match a clean single run.</li>
+</ol>
+<p>The last item is the real acceptance test. Simulate the failure — kill the process between steps, truncate a file by hand, delete the journal — and confirm the re-run converges. If it does, the patch is idempotent in practice, not just in design.</p>
+<p>More notes like this ship every week on this site.</p>
+<hr />
+<h2 id="daily-picks">Daily Picks</h2>
+<blockquote>
+<p>The following pairs are selected from the multi-timeframe trend scanner (Gate.io futures) and are for technical-analysis study only — not investment advice.
+Data updated: 2026-12-31 08:47:00</p>
+</blockquote>
+<h3 id="long">Long</h3>
+<table>
+<thead>
+<tr>
+<th>Pair</th>
+<th>Signal</th>
+<th>Price</th>
+<th>Take Profit</th>
+<th>Stop Loss</th>
+<th>R/R</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>APR</td>
+<td>弱做多</td>
+<td>$0.0231</td>
+<td>$0.024</td>
+<td>$0.0227</td>
+<td>1:2.8</td>
+</tr>
+<tr>
+<td>NEAR</td>
+<td>高质量标的做多</td>
+<td>$2.5613</td>
+<td>$2.6433</td>
+<td>$2.5101</td>
+<td>1:1.6</td>
+</tr>
+</tbody>
+</table>
+<p><em>2 picks selected. Scanner runs every 15 minutes.</em></p>
+            </div>
+            <div class="post-tags"><span class="tag-badge">idempotency</span><span class="tag-badge">deployment script</span><span class="tag-badge">re-runnable</span><span class="tag-badge">patching</span></div>
+            <div class="post-footer">
+                <span>Author: mattleeee</span>
+                <span><a href="https://github.com/mattleeee">GitHub</a></span>
+            </div>
+        </article>
+        </div>
+    </main>
+    <footer>
+        <p>&copy; 2026 Code & Quant. Powered by Python &amp; GitHub Pages</p>
+    </footer>
+<button class="back-to-top" id="backToTop" onclick="document.body.scrollIntoView({behavior:'smooth'})">&#8593;</button>
+    <script src="https://cdn.jsdelivr.net/npm/highlight.js@11/highlight.min.js"></script>
+    <script>hljs.highlightAll();</script>
+    <script>
+    // Reading progress bar
+    window.addEventListener('scroll', function() {{
+        var h = document.documentElement;
+        var st = h.scrollTop || document.body.scrollTop;
+        var sh = h.scrollHeight - h.clientHeight;
+        var pct = sh > 0 ? (st / sh) * 100 : 0;
+        var bar = document.getElementById('readingProgress');
+        if (bar) bar.style.width = pct + '%';
+        // Back-to-top button
+        var btn = document.getElementById('backToTop');
+        if (btn) {{
+            if (st > 300) btn.classList.add('show');
+            else btn.classList.remove('show');
+        }}
+    }});
+    </script>
+</body>
+</html>
