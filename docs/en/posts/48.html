@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Counterfactual Replay Backtests: What If the Circuit Breaker Had Been On - Code & Quant</title>
+    <meta name="author" content="mattleeee">
+        <meta name="description" content="The Problem With &quot;Just Add the Rule and Re-Run&quot; Every risk rule gets proposed the same way: someone points at a bad week...">
+    <meta name="keywords" content="counterfactual,replay backtest,what-if analysis,backtesting">
+    <meta property="og:title" content="Counterfactual Replay Backtests: What If the Circuit Breaker Had Been On">
+    <meta property="og:description" content="The Problem With &quot;Just Add the Rule and Re-Run&quot; Every risk rule gets proposed the same way: someone points at a bad week...">
+    <meta property="og:type" content="article">
+    <meta property="og:site_name" content="Code & Quant">
+    <meta property="og:url" content="https://www.hkcode.dpdns.org/en/posts/48.html">
+    <link rel="stylesheet" href="/en/css/style.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11/styles/github-dark.min.css">
+</head>
+<body>
+<div class="reading-progress" id="readingProgress"></div>
+    <header>
+        <nav>
+            <a href="/en/" class="logo">Code & Quant</a>
+            <div class="nav-links">
+                <a href="/en/">Home</a>
+                <a href="/en/categories.html">Categories</a>
+                <a href="/en/about.html">About</a>
+                <a href="/">中文</a>
+            </div>
+        </nav>
+    </header>
+    <main>
+        <div class="article-wrapper">
+        <article class="post">
+            <h1>Counterfactual Replay Backtests: What If the Circuit Breaker Had Been On</h1>
+            <div class="post-meta">
+                <span class="date">2027-01-01</span>
+                <span class="category"><span class="tag-badge">Quant Trading</span></span>
+            </div>
+            <div class="post-content">
+<p>Every risk rule gets proposed the same way: someone points at a bad week in the equity curve and says "a circuit breaker would have stopped this." The standard backtest cannot answer that. The backtest that produced the equity curve ran under the old rules, and the trade log it emitted is a record of decisions that were actually made. Re-running the strategy with the new rule gives you a <em>different</em> strategy, not a counterfactual of the one you traded. Different entries mean different position sizing, different capital availability, different exits — and after a few weeks the two paths have nothing in common.</p>
+<p>Counterfactual replay takes the opposite approach. You keep the realized trade log as the ground truth for <em>what the market did to this strategy</em>, and you overlay the new rule on top of the recorded decisions. You are not re-simulating the strategy. You are re-simulating the <em>risk layer</em>.</p>
+<p>This is a much smaller, much more tractable problem, and it answers the question people actually ask: "given the trades we took, what would the new rule have removed, and what would the chain of consequences have been?"</p>
+<h2 id="what-the-replay-engine-actually-does">What the Replay Engine Actually Does</h2>
+<p>The input is a trade log with, at minimum, four columns: entry timestamp, entry price, exit timestamp, exit price, plus a signed PnL. The output is a filtered log plus a diff report.</p>
+<p>The core loop is deceptively simple:</p>
+<ol>
+<li>Walk the trade log in entry-time order.</li>
+<li>For each trade, evaluate the new rule against the <em>replayed</em> state (not the realized state).</li>
+<li>If the rule blocks the entry, drop the trade and its exit entirely.</li>
+<li>If the rule allows it, keep the trade and update the replayed state.</li>
+</ol>
+<pre class="codehilite"><code class="language-python">from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Callable
+
+@dataclass
+class Trade:
+    entry_ts: datetime
+    entry_px: float
+    exit_ts: datetime
+    exit_px: float
+    pnl: float
+    symbol: str = &quot;&quot;
+
+@dataclass
+class ReplayState:
+    equity: float
+    peak_equity: float
+    consec_losses: int = 0
+    day_pnl: dict = field(default_factory=dict)
+    blocked: list = field(default_factory=list)
+
+def replay(
+    trades: list[Trade],
+    rule: Callable[[Trade, ReplayState], bool],
+    start_equity: float,
+) -&gt; tuple[list[Trade], ReplayState]:
+    state = ReplayState(equity=start_equity, peak_equity=start_equity)
+    kept: list[Trade] = []
+
+    for t in sorted(trades, key=lambda x: x.entry_ts):
+        if not rule(t, state):
+            state.blocked.append(t)
+            continue
+
+        kept.append(t)
+        state.equity += t.pnl
+        state.peak_equity = max(state.peak_equity, state.equity)
+        state.consec_losses = state.consec_losses + 1 if t.pnl &lt; 0 else 0
+        day = t.exit_ts.date()
+        state.day_pnl[day] = state.day_pnl.get(day, 0.0) + t.pnl
+
+    return kept, state
+</code></pre>
+
+<p>A drawdown circuit breaker is then a two-line rule:</p>
+<pre class="codehilite"><code class="language-python">def drawdown_breaker(limit: float = 0.08):
+    def rule(t: Trade, s: ReplayState) -&gt; bool:
+        dd = 1.0 - s.equity / s.peak_equity
+        return dd &lt; limit
+    return rule
+</code></pre>
+
+<p>Note the crucial detail: <code>s.equity</code> is the <em>replayed</em> equity, not the realized one. If the breaker blocked a losing trade at 10:00, the equity used to evaluate the 11:00 trade is the equity that never took that loss. That is the whole point.</p>
+<h2 id="chain-effects-are-the-hard-part">Chain Effects Are the Hard Part</h2>
+<p>The naive implementation above already handles the most common chain effect: a blocked trade removes its PnL, which changes the equity path, which changes whether <em>later</em> trades trip the breaker. That is the primary feedback loop and it is handled for free by updating state only on kept trades.</p>
+<p>But there are two harder cases.</p>
+<h3 id="case-1-rules-keyed-on-trade-counts-or-streaks">Case 1: Rules keyed on trade counts or streaks</h3>
+<p>A rule like "stop after 3 consecutive losses" depends on the sequence of <em>kept</em> trades. If trade #7 was blocked by a different rule, then trade #8 becomes the third loss in a row instead of the fourth, and the streak resets differently. The <code>consec_losses</code> counter in the state above handles this correctly because it only increments on kept trades.</p>
+<h3 id="case-2-rules-that-reference-which-trades-happened">Case 2: Rules that reference <em>which</em> trades happened</h3>
+<p>This is where replay breaks down and you have to be honest about it. Suppose the strategy's position sizing depends on the number of open positions, and the new rule blocks an entry that would have occupied a slot. In reality, the strategy would have taken a <em>different</em> trade in that slot — one that isn't in the log at all. Replay cannot invent trades that never happened.</p>
+<p>The practical fix is to scope the rule: counterfactual replay is valid for rules that act as a <em>filter</em> on realized decisions (breakers, cooldowns, per-symbol caps, daily loss limits). It is not valid for rules that change <em>which</em> opportunities get selected from the universe. Know which kind you are testing.</p>
+<pre class="codehilite"><code class="language-python">def cooldown_rule(minutes: int = 30):
+    last_exit: dict[str, datetime] = {}
+    def rule(t: Trade, s: ReplayState) -&gt; bool:
+        prev = last_exit.get(t.symbol)
+        if prev and (t.entry_ts - prev).total_seconds() &lt; minutes * 60:
+            return False
+        last_exit[t.symbol] = t.exit_ts
+        return True
+    return rule
+</code></pre>
+
+<p>The cooldown above mutates closure state on <em>allowed</em> trades only — which is correct, because a blocked trade never happened and therefore never started a cooldown.</p>
+<h2 id="choosing-the-valuation-approximation">Choosing the Valuation Approximation</h2>
+<p>Here is the ugly truth: when a trade is blocked, its PnL disappears from the replayed equity. But the <em>market</em> still moved. If you value the replayed portfolio purely from the realized trade log, you are implicitly assuming that a blocked trade's capital sat in cash earning zero, and that the price at which the <em>next</em> trade would have been entered is the same as in the log.</p>
+<p>That last assumption is usually wrong. If the breaker blocked an entry at 10:00, the strategy would have been flat at 10:00 — but the <em>next</em> logged entry at 11:00 was priced under the assumption that the strategy was already in a position. Actually, no: the logged entry price is the market price at 11:00, and that price exists regardless of what the strategy did. So the entry price of the next trade is <em>not</em> affected by the block. Good.</p>
+<p>What <em>is</em> affected is the capital available. If the blocked trade would have tied up margin from 10:00 to 14:00, then the 11:00 trade — which in reality was taken with that margin already committed — would in the counterfactual have been taken with <em>more</em> free capital. Position sizing that scales with free capital would have sized up. Replay does not model this.</p>
+<p>The pragmatic compromise is to use a proxy price for valuation of the blocked interval, so that the replayed equity curve has a value at every timestamp, not just at trade exits. The 1-hour candle open is a reasonable proxy: it is dense, it is cheap to fetch, and it is close enough to the execution price that the error is dominated by the rule's effect, not by the proxy.</p>
+<pre class="codehilite"><code class="language-python">def value_blocked_interval(
+    blocked: Trade,
+    candles_1h: dict[datetime, float],
+) -&gt; float:
+    &quot;&quot;&quot;Mark-to-market the blocked trade's interval at 1h opens.&quot;&quot;&quot;
+    marks = [
+        px for ts, px in candles_1h.items()
+        if blocked.entry_ts &lt;= ts &lt;= blocked.exit_ts
+    ]
+    if not marks:
+        return 0.0
+    # Signed return of the blocked interval, marked at hourly opens.
+    return (marks[-1] - marks[0]) / marks[0]
+</code></pre>
+
+<p>Use this only for reporting the <em>opportunity cost</em> of the block — "the breaker saved you X in realized losses but cost you Y in missed marks." Do not feed it back into the equity state used by the rule, or you will double-count.</p>
+<h2 id="the-honest-limitations-list">The Honest Limitations List</h2>
+<p>Counterfactual replay is a diagnostic, not a simulator. Write these on the wall before you trust a number.</p>
+<p><strong>No capital-occupation modeling.</strong> The replayed state knows PnL but not margin. If the blocked trade would have occupied capital that the next trade needed, the counterfactual is optimistic about how many trades could have been taken. For strategies with fixed per-trade sizing and no capital constraint, this is negligible. For anything with a portfolio-level margin check, it is not.</p>
+<p><strong>Proxy-price error.</strong> The 1h candle open is a proxy. It is not the price at which the strategy would have executed, and it is not the price at which a stop would have triggered. If your rule is sensitive to intrabar highs and lows, hourly opens will understate the effect. Use finer candles if the rule depends on them, and accept the data cost.</p>
+<p><strong>Selection bias in the log.</strong> The realized log only contains trades the strategy <em>chose</em> to take. If the new rule would have changed the strategy's <em>selection</em> — not just filtered it — replay cannot see the trades that would have been selected instead. This is the boundary between replay and full re-simulation, and it is a hard boundary.</p>
+<p><strong>Regime dependence.</strong> The counterfactual is valid for the market regime in the log. If the breaker would have kept you flat through a drawdown that then reversed violently, the replayed curve will look worse than the realized one — and that is a real result, not a bug. Report both directions.</p>
+<p><strong>No path-dependent exit modeling.</strong> If the new rule would have changed <em>when</em> a kept trade exited (e.g., a trailing stop that fires earlier because equity is lower), replay does not capture it. The exit timestamps are taken as given.</p>
+<p>None of these invalidate the method. They define its scope. The value of counterfactual replay is that it is cheap, it is auditable, and it answers the specific question "what did this rule remove from the trades we actually took" without pretending to be a full simulator.</p>
+<h2 id="a-minimal-diff-report">A Minimal Diff Report</h2>
+<p>The output that actually gets read is a table, not an equity curve.</p>
+<pre class="codehilite"><code class="language-python">def diff_report(realized: list[Trade], replayed: list[Trade], blocked: list[Trade]) -&gt; dict:
+    realized_pnl = sum(t.pnl for t in realized)
+    replayed_pnl = sum(t.pnl for t in replayed)
+    blocked_pnl = sum(t.pnl for t in blocked)
+    return {
+        &quot;trades_realized&quot;: len(realized),
+        &quot;trades_replayed&quot;: len(replayed),
+        &quot;trades_blocked&quot;: len(blocked),
+        &quot;pnl_realized&quot;: round(realized_pnl, 2),
+        &quot;pnl_replayed&quot;: round(replayed_pnl, 2),
+        &quot;pnl_avoided_by_breaker&quot;: round(-blocked_pnl, 2),
+        &quot;net_delta&quot;: round(replayed_pnl - realized_pnl, 2),
+    }
+</code></pre>
+
+<p>If <code>net_delta</code> is positive, the breaker helped on this log. If it is negative, the breaker blocked trades that would have made money — and now you know <em>which</em> ones, because <code>blocked</code> is a list you can sort by PnL.</p>
+<p>That is the whole method: replay the risk layer over the realized decisions, update state only on kept trades, mark blocked intervals with a proxy price for reporting, and keep the limitations list next to the results.</p>
+<p>More notes like this ship every week on this site.</p>
+            </div>
+            <div class="post-tags"><span class="tag-badge">counterfactual</span><span class="tag-badge">replay backtest</span><span class="tag-badge">what-if analysis</span><span class="tag-badge">backtesting</span></div>
+            <div class="post-footer">
+                <span>Author: mattleeee</span>
+                <span><a href="https://github.com/mattleeee">GitHub</a></span>
+            </div>
+        </article>
+        </div>
+    </main>
+    <footer>
+        <p>&copy; 2027 Code & Quant. Powered by Python &amp; GitHub Pages</p>
+    </footer>
+<button class="back-to-top" id="backToTop" onclick="document.body.scrollIntoView({behavior:'smooth'})">&#8593;</button>
+    <script src="https://cdn.jsdelivr.net/npm/highlight.js@11/highlight.min.js"></script>
+    <script>hljs.highlightAll();</script>
+    <script>
+    // Reading progress bar
+    window.addEventListener('scroll', function() {{
+        var h = document.documentElement;
+        var st = h.scrollTop || document.body.scrollTop;
+        var sh = h.scrollHeight - h.clientHeight;
+        var pct = sh > 0 ? (st / sh) * 100 : 0;
+        var bar = document.getElementById('readingProgress');
+        if (bar) bar.style.width = pct + '%';
+        // Back-to-top button
+        var btn = document.getElementById('backToTop');
+        if (btn) {{
+            if (st > 300) btn.classList.add('show');
+            else btn.classList.remove('show');
+        }}
+    }});
+    </script>
+</body>
+</html>
