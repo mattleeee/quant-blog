@@ -7,6 +7,13 @@
         <language>en-us</language>
         
         <item>
+            <title>Counterfactual Replay Backtests: What If the Circuit Breaker Had Been On</title>
+            <link>https://www.hkcode.dpdns.org/en/posts/48.html</link>
+            <description>The Problem With &quot;Just Add the Rule and Re-Run&quot; Every risk rule gets proposed the same way: someone points at a bad week in the equity curve and says &quot;a circuit...</description>
+            <pubDate>2027-01-01</pubDate>
+            <category>Quant Trading</category>
+        </item>
+        <item>
             <title>Idempotent Deployment: Designing a Patch Script You Can Re-Run</title>
             <link>https://www.hkcode.dpdns.org/en/posts/47.html</link>
             <description>Deployment scripts fail in the middle. A network drop, a reboot, a killed SSH session, a full disk — the process dies between step 4 and step 5, and now the rem...</description>
@@ -137,13 +144,6 @@
             <link>https://www.hkcode.dpdns.org/en/posts/41.html</link>
             <description>The Problem With Per-Position Stops in a Correlated Book A multi-strategy paper account ran fine for weeks, then gave back almost everything in one market-wide ...</description>
             <pubDate>2026-11-08</pubDate>
-            <category>Quant Trading</category>
-        </item>
-        <item>
-            <title>Long-Hold Token Positions: Sizing and Liquidation Protection</title>
-            <link>https://www.hkcode.dpdns.org/en/posts/40.html</link>
-            <description>Long-term holding is often framed as the opposite of active risk management: you pick an asset, size it, and wait....</description>
-            <pubDate>2026-11-07</pubDate>
             <category>Quant Trading</category>
         </item>
     </channel>
