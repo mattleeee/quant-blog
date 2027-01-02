@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>One API Call for the Whole Market: Batch Position Valuation - Code & Quant</title>
+    <meta name="author" content="mattleeee">
+        <meta name="description" content="The N+1 problem hiding in your position dashboard A position valuation loop is one of those pieces of code that looks ha...">
+    <meta name="keywords" content="batch valuation,tickers API,performance,rate limiting">
+    <meta property="og:title" content="One API Call for the Whole Market: Batch Position Valuation">
+    <meta property="og:description" content="The N+1 problem hiding in your position dashboard A position valuation loop is one of those pieces of code that looks ha...">
+    <meta property="og:type" content="article">
+    <meta property="og:site_name" content="Code & Quant">
+    <meta property="og:url" content="https://www.hkcode.dpdns.org/en/posts/49.html">
+    <link rel="stylesheet" href="/en/css/style.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11/styles/github-dark.min.css">
+</head>
+<body>
+<div class="reading-progress" id="readingProgress"></div>
+    <header>
+        <nav>
+            <a href="/en/" class="logo">Code & Quant</a>
+            <div class="nav-links">
+                <a href="/en/">Home</a>
+                <a href="/en/categories.html">Categories</a>
+                <a href="/en/about.html">About</a>
+                <a href="/">中文</a>
+            </div>
+        </nav>
+    </header>
+    <main>
+        <div class="article-wrapper">
+        <article class="post">
+            <h1>One API Call for the Whole Market: Batch Position Valuation</h1>
+            <div class="post-meta">
+                <span class="date">2027-01-02</span>
+                <span class="category"><span class="tag-badge">API Integration</span></span>
+            </div>
+            <div class="post-content">
+<p>A position valuation loop is one of those pieces of code that looks harmless until you run it against a real account. You have 40 open positions across spot and futures. You need a mark price for each one to compute unrealized PnL, exposure, and margin usage. The straightforward implementation queries the exchange once per symbol:</p>
+<pre class="codehilite"><code class="language-python">def value_positions_naive(positions, fetch_ticker):
+    total = 0.0
+    for pos in positions:
+        ticker = fetch_ticker(pos[&quot;symbol&quot;])   # one HTTP round trip each
+        total += pos[&quot;qty&quot;] * float(ticker[&quot;last&quot;])
+    return total
+</code></pre>
+
+<p>Forty positions means forty sequential HTTP requests. At 150–300 ms per round trip from a cloud VM to an exchange endpoint, that is 6 to 12 seconds of wall clock time for a number you wanted "in real time." Worse, it is forty chances to hit a rate limit, forty chances to time out, and forty places where a transient 429 turns into an exception that kills the whole valuation.</p>
+<p>The fix is structural, not micro-optimizational: stop asking per symbol, ask once for the whole market.</p>
+<h2 id="the-tickers-endpoint-as-a-price-snapshot">The tickers endpoint as a price snapshot</h2>
+<p>Most exchange APIs expose a bulk tickers endpoint — <code>/api/v5/market/tickers?instType=SWAP</code>, <code>/fapi/v1/ticker/price</code>, <code>/v2/tickers</code>, and so on. The response is a list of objects, one per instrument, each containing at minimum a symbol and a last price. Some venues return hundreds or thousands of instruments in a single payload; a few hundred kilobytes of JSON is normal.</p>
+<p>The important property is that this is a <strong>snapshot</strong>, not a subscription. You get a coherent view of the market at one instant, which is actually better for valuation than forty sequential reads that span a 10-second window and mix prices from different moments.</p>
+<p>The pattern is always the same: fetch once, index by symbol, then do all lookups locally.</p>
+<pre class="codehilite"><code class="language-python">def build_price_map(tickers_payload):
+    &quot;&quot;&quot;Turn a raw tickers response into {symbol: float(price)}.&quot;&quot;&quot;
+    prices = {}
+    for row in tickers_payload:
+        symbol = row.get(&quot;symbol&quot;) or row.get(&quot;instId&quot;)
+        last = row.get(&quot;last&quot;) or row.get(&quot;lastPrice&quot;)
+        if symbol is None or last is None:
+            continue
+        try:
+            prices[symbol] = float(last)
+        except (TypeError, ValueError):
+            continue
+    return prices
+</code></pre>
+
+<p>Two defensive details matter here. First, accept both field naming conventions if you talk to more than one venue — <code>symbol</code>/<code>last</code> on one, <code>instId</code>/<code>last</code> on another — so the same indexer works everywhere. Second, coerce to <code>float</code> inside a <code>try</code>, because some venues return <code>""</code> or <code>null</code> for instruments that have never traded. A single bad row should not poison the map.</p>
+<p>Now valuation is a dictionary lookup per position, with no I/O:</p>
+<pre class="codehilite"><code class="language-python">def value_positions(positions, price_map):
+    total = 0.0
+    missing = []
+    for pos in positions:
+        price = price_map.get(pos[&quot;symbol&quot;])
+        if price is None:
+            missing.append(pos[&quot;symbol&quot;])
+            continue
+        total += pos[&quot;qty&quot;] * price
+    return total, missing
+</code></pre>
+
+<p>That is O(N) in positions with O(1) per lookup, and the only network call happened once. The <code>missing</code> list is the interesting part — we will come back to it.</p>
+<h2 id="what-the-comparison-actually-looks-like">What the comparison actually looks like</h2>
+<p>It is worth measuring rather than assuming, because the gap is larger than people expect and it is not only about latency.</p>
+<table>
+<thead>
+<tr>
+<th>Approach</th>
+<th>HTTP requests</th>
+<th>Wall time (40 positions, 200 ms RTT)</th>
+<th>Failure surface</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Per-symbol loop</td>
+<td>40</td>
+<td>~8.0 s</td>
+<td>40 independent failure points</td>
+</tr>
+<tr>
+<td>Batch tickers</td>
+<td>1</td>
+<td>~0.3 s</td>
+<td>1 failure point, whole snapshot</td>
+</tr>
+</tbody>
+</table>
+<p>The latency ratio is roughly N:1, which is obvious. The less obvious win is request budget. If your key allows 20 requests per second on the market-data endpoint, the per-symbol loop consumes your entire budget for a single valuation pass — and if you run valuation on a 5-second timer, you are permanently at the ceiling with no headroom for anything else. The batch call uses one request per pass, leaving the budget free for order placement, account queries, and everything else that shares the same limit.</p>
+<p>There is a third effect: payload size versus request count. A full tickers response might be 300 KB, while 40 individual ticker responses total maybe 8 KB. If you are on a metered connection or a tight bandwidth budget, that trade-off is real. In practice, on any server-class connection, 300 KB in one request is far cheaper than 40 round trips, because latency dominates bandwidth at these sizes. If the payload genuinely bothers you, most venues let you filter by instrument type (<code>instType=SWAP</code> versus <code>SPOT</code>) so you only pull the universe you actually hold.</p>
+<h3 id="caching-the-map">Caching the map</h3>
+<p>You rarely need a fresh snapshot per valuation. Build the map on a timer — every 2 to 5 seconds is plenty for mark-to-market — and let the valuation function read from the cached dict. That decouples network cadence from computation cadence, which is the whole point of the pattern.</p>
+<pre class="codehilite"><code class="language-python">import time
+
+class PriceCache:
+    def __init__(self, fetch_tickers, ttl=3.0):
+        self._fetch = fetch_tickers
+        self._ttl = ttl
+        self._map = {}
+        self._fetched_at = 0.0
+
+    def get(self):
+        if time.monotonic() - self._fetched_at &gt; self._ttl:
+            self._map = build_price_map(self._fetch())
+            self._fetched_at = time.monotonic()
+        return self._map
+</code></pre>
+
+<p>Note that the refresh is lazy: the first caller after expiry pays the latency. If you would rather never block a valuation on the network, run the refresh in a background thread and have <code>get()</code> return the last good map unconditionally.</p>
+<h2 id="missing-symbols-skip-dont-abort">Missing symbols: skip, don't abort</h2>
+<p>This is where batch valuation differs most from the per-symbol version, and where most implementations get it wrong.</p>
+<p>With per-symbol calls, a missing symbol raises on that one request. You can catch it, log it, and move on — the other 39 positions still get valued. With a batch call, there is no per-symbol error channel. The symbol simply is not in the response. That can happen for several reasons:</p>
+<ul>
+<li>The instrument was delisted or renamed while you still hold a position in it.</li>
+<li>You requested <code>instType=SWAP</code> but the position is a spot holding.</li>
+<li>The venue paginates its tickers endpoint and you only fetched page one.</li>
+<li>The symbol string in your position record has different casing or a different separator than the exchange uses (<code>BTC-USDT-SWAP</code> versus <code>BTCUSDT</code>).</li>
+</ul>
+<p>The wrong response is to raise and abort the entire valuation. One delisted dust position should not blind you to the other 39. The right response is to record the miss, exclude that position from the total, and keep going — exactly as the <code>missing</code> list above does.</p>
+<p>But "skip" needs a policy, because a silently excluded position makes your total wrong in a way nobody notices. Three things make skipping safe:</p>
+<pre class="codehilite"><code class="language-python">def value_positions_strict(positions, price_map):
+    total = 0.0
+    missing = []
+    for pos in positions:
+        price = price_map.get(pos[&quot;symbol&quot;])
+        if price is None:
+            missing.append(pos[&quot;symbol&quot;])
+            continue
+        total += pos[&quot;qty&quot;] * price
+
+    if missing:
+        # Surface it loudly; do not let the total look complete.
+        log.warning(
+            &quot;valuation incomplete: %d/%d symbols unpriced: %s&quot;,
+            len(missing), len(positions), &quot;, &quot;.join(missing[:10]),
+        )
+    return {
+        &quot;total&quot;: total,
+        &quot;priced&quot;: len(positions) - len(missing),
+        &quot;unpriced&quot;: missing,
+        &quot;complete&quot;: not missing,
+    }
+</code></pre>
+
+<p>Return a structured result rather than a bare float. Downstream code can then decide whether an incomplete valuation is acceptable — a dashboard can render a partial total with a warning badge, while a margin check can refuse to act on it. The <code>complete</code> flag is the contract.</p>
+<p>If a symbol is persistently missing, the fix is upstream: normalize your position symbols to the exchange's canonical format at ingestion time, and make sure your tickers request covers every instrument type you hold. A small alias table handles the rest.</p>
+<pre class="codehilite"><code class="language-python">SYMBOL_ALIASES = {
+    &quot;BTCUSDT&quot;: &quot;BTC-USDT-SWAP&quot;,
+    &quot;ETHUSDT&quot;: &quot;ETH-USDT-SWAP&quot;,
+}
+
+def canonical(symbol):
+    return SYMBOL_ALIASES.get(symbol, symbol)
+</code></pre>
+
+<h2 id="timeout-and-retry-around-a-single-point-of-failure">Timeout and retry around a single point of failure</h2>
+<p>Consolidating 40 calls into 1 removes 39 failure points but concentrates the remaining one. If that single tickers request hangs, your valuation hangs. If it 500s, your valuation 500s. The batch design is a net win, but it needs a deliberate failure policy.</p>
+<h3 id="timeouts">Timeouts</h3>
+<p>Set an explicit connect and read timeout, and keep them short. A tickers snapshot that takes more than a couple of seconds is not useful for real-time valuation anyway.</p>
+<pre class="codehilite"><code class="language-python">import requests
+
+def fetch_tickers(base_url, inst_type, timeout=(2.0, 5.0)):
+    resp = requests.get(
+        f&quot;{base_url}/market/tickers&quot;,
+        params={&quot;instType&quot;: inst_type},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()[&quot;data&quot;]
+</code></pre>
+
+<p>The <code>(connect, read)</code> tuple is the important part. A bare <code>timeout=5</code> applies per socket operation and can still hang far longer than you expect on a stalled connection.</p>
+<h3 id="retry-with-backoff-but-bounded">Retry with backoff, but bounded</h3>
+<p>Retry the tickers call on transient failures — connection errors, timeouts, 429, 5xx — with exponential backoff and jitter. Do not retry 4xx other than 429; a bad request will stay bad.</p>
+<pre class="codehilite"><code class="language-python">import random
+
+def fetch_tickers_with_retry(base_url, inst_type, attempts=3, base_delay=0.5):
+    last_exc = None
+    for attempt in range(attempts):
+        try:
+            return fetch_tickers(base_url, inst_type)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            last_exc = exc
+        except requests.HTTPError as exc:
+            status = exc.response.status_code
+            if status != 429 and status &lt; 500:
+                raise
+            last_exc = exc
+
+        delay = base_delay * (2 ** attempt) + random.uniform(0, 0.2)
+        time.sleep(delay)
+
+    raise RuntimeError(f&quot;tickers fetch failed after {attempts} attempts&quot;) from last_exc
+</code></pre>
+
+<p>On a 429, honor <code>Retry-After</code> if the response includes it — that is the venue telling you exactly how long to wait, and ignoring it is how a soft throttle becomes a hard ban.</p>
+<h3 id="stale-on-failure">Stale-on-failure</h3>
+<p>The best failure policy for a valuation loop is usually to keep serving the last good snapshot rather than fail. A price map that is 8 seconds old is almost always better than no price map at all, as long as you label it.</p>
+<pre class="codehilite"><code class="language-python">class ResilientPriceCache:
+    def __init__(self, fetch, ttl=3.0, max_stale=30.0):
+        self._fetch = fetch
+        self._ttl = ttl
+        self._max_stale = max_stale
+        self._map = {}
+        self._fetched_at = None
+
+    def get(self):
+        now = time.monotonic()
+        fresh = self._fetched_at is not None and now - self._fetched_at &lt;= self._ttl
+        if fresh:
+            return self._map, 0.0
+
+        try:
+            self._map = build_price_map(self._fetch())
+            self._fetched_at = now
+            return self._map, 0.0
+        except Exception as exc:
+            if self._fetched_at is None:
+                raise
+            age = now - self._fetched_at
+            if age &gt; self._max_stale:
+                raise
+            log.warning(&quot;serving stale prices, age=%.1fs: %s&quot;, age, exc)
+            return self._map, age
+</code></pre>
+
+<p>Returning the staleness alongside the map lets the caller annotate the output: "valued at 12:04:31, prices 6.2 s stale." That is honest and actionable, and it keeps the dashboard alive through a venue hiccup instead of blanking out.</p>
+<h2 id="putting-it-together">Putting it together</h2>
+<p>The full loop, once the pieces are in place, is short:</p>
+<pre class="codehilite"><code class="language-python">def run_valuation(positions, cache):
+    price_map, stale = cache.get()
+    result = value_positions_strict(positions, price_map)
+    result[&quot;stale_seconds&quot;] = round(stale, 2)
+    return result
+</code></pre>
+
+<p>One HTTP request per refresh cycle, O(1) lookup per position, explicit handling of unpriced symbols, and a bounded, jittered retry path with a stale-data fallback. The per-symbol loop is not wrong, it is just the wrong shape for a market-wide read — and once you have the price map, you will find other uses for it: exposure aggregation by quote currency, quick sanity checks on fills, and cross-checking your own order prices against the last traded price.</p>
+<p>More notes like this ship every week on this site.</p>
+            </div>
+            <div class="post-tags"><span class="tag-badge">batch valuation</span><span class="tag-badge">tickers API</span><span class="tag-badge">performance</span><span class="tag-badge">rate limiting</span></div>
+            <div class="post-footer">
+                <span>Author: mattleeee</span>
+                <span><a href="https://github.com/mattleeee">GitHub</a></span>
+            </div>
+        </article>
+        </div>
+    </main>
+    <footer>
+        <p>&copy; 2027 Code & Quant. Powered by Python &amp; GitHub Pages</p>
+    </footer>
+<button class="back-to-top" id="backToTop" onclick="document.body.scrollIntoView({behavior:'smooth'})">&#8593;</button>
+    <script src="https://cdn.jsdelivr.net/npm/highlight.js@11/highlight.min.js"></script>
+    <script>hljs.highlightAll();</script>
+    <script>
+    // Reading progress bar
+    window.addEventListener('scroll', function() {{
+        var h = document.documentElement;
+        var st = h.scrollTop || document.body.scrollTop;
+        var sh = h.scrollHeight - h.clientHeight;
+        var pct = sh > 0 ? (st / sh) * 100 : 0;
+        var bar = document.getElementById('readingProgress');
+        if (bar) bar.style.width = pct + '%';
+        // Back-to-top button
+        var btn = document.getElementById('backToTop');
+        if (btn) {{
+            if (st > 300) btn.classList.add('show');
+            else btn.classList.remove('show');
+        }}
+    }});
+    </script>
+</body>
+</html>
