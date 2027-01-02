@@ -7,6 +7,13 @@
         <language>en-us</language>
         
         <item>
+            <title>One API Call for the Whole Market: Batch Position Valuation</title>
+            <link>https://www.hkcode.dpdns.org/en/posts/49.html</link>
+            <description>The N+1 problem hiding in your position dashboard A position valuation loop is one of those pieces of code that looks harmless until you run it against a real a...</description>
+            <pubDate>2027-01-02</pubDate>
+            <category>API Integration</category>
+        </item>
+        <item>
             <title>Counterfactual Replay Backtests: What If the Circuit Breaker Had Been On</title>
             <link>https://www.hkcode.dpdns.org/en/posts/48.html</link>
             <description>The Problem With &quot;Just Add the Rule and Re-Run&quot; Every risk rule gets proposed the same way: someone points at a bad week in the equity curve and says &quot;a circuit...</description>
@@ -137,13 +144,6 @@
             <link>https://www.hkcode.dpdns.org/en/posts/42.html</link>
             <description>The Problem With a Single Backtest A backtest gives you a number: total PnL, Sharpe, max drawdown....</description>
             <pubDate>2026-11-09</pubDate>
-            <category>Quant Trading</category>
-        </item>
-        <item>
-            <title>Pool-Level Drawdown Circuit Breaker: Deciding Risk Controls with Counterfactual Backtests</title>
-            <link>https://www.hkcode.dpdns.org/en/posts/41.html</link>
-            <description>The Problem With Per-Position Stops in a Correlated Book A multi-strategy paper account ran fine for weeks, then gave back almost everything in one market-wide ...</description>
-            <pubDate>2026-11-08</pubDate>
             <category>Quant Trading</category>
         </item>
     </channel>
